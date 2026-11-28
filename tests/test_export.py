@@ -142,6 +142,16 @@ class ExportTests(unittest.TestCase):
             export.execute_plan(plan, self.target, info_reader=wrong)
         self.assertEqual(list(self.target.iterdir()), [])
 
+    def test_exfat_two_second_timestamp_rounding_is_accepted(self):
+        expected_ns = 1_700_000_001_000_000_000
+        expected = export.filetime_value(expected_ns)
+        with patch.object(export, "get_file_times",
+                          return_value=(expected, expected + 20_000_000)):
+            self.assertTrue(export.timestamps_match(self.target, expected_ns))
+        with patch.object(export, "get_file_times",
+                          return_value=(expected, expected + 20_000_001)):
+            self.assertFalse(export.timestamps_match(self.target, expected_ns))
+
     def test_incomplete_partial_space_is_reclaimed_for_resume(self):
         plan, summary = self.plan()
         header, rows, _ = export.read_plan(plan)
@@ -155,3 +165,20 @@ class ExportTests(unittest.TestCase):
         export.execute_plan(plan, self.target, info_reader=self.info)
         self.assertFalse(partial.exists())
         self.assertEqual(export.file_sha256(destination), rows[0]["sha256"])
+
+    def test_atomic_state_retries_a_transient_windows_lock(self):
+        path = self.reports / "state.json"
+        original = export.os.replace
+        calls = 0
+
+        def transient_lock(source, destination):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise PermissionError("temporarily locked")
+            return original(source, destination)
+
+        with patch.object(export.os, "replace", transient_lock):
+            export.atomic_state(path, {"completed_files": 1})
+        self.assertEqual(json.loads(path.read_text()), {"completed_files": 1})
+        self.assertEqual(calls, 2)

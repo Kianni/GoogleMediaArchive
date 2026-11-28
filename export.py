@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+from tempfile import NamedTemporaryFile
 import time
 import unicodedata
 from zipfile import ZipFile
@@ -24,7 +25,9 @@ INVALID_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL",
                   *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 FILETIME_EPOCH = 116444736000000000
-TIMESTAMP_TOLERANCE_100NS = 200_000  # exFAT stores creation and modification in 10 ms units.
+# exFAT modification time has two-second base granularity. Windows rounds up to
+# the next representable even second, while creation time retains 10 ms units.
+TIMESTAMP_TOLERANCE_100NS = 20_000_000
 
 
 def utc_now():
@@ -446,12 +449,24 @@ def copy_record(zip_file, record, destination, partial, progress):
 
 
 def atomic_state(path, value):
-    temporary = path.with_suffix(".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
+    with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=path.name + ".", suffix=".tmp", delete=False) as stream:
+        temporary = Path(stream.name)
         json.dump(value, stream, sort_keys=True)
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    try:
+        for attempt in range(10):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 class Progress:
